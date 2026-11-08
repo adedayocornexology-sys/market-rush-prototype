@@ -25,6 +25,8 @@ import { CityAudioSystem } from './audio-system.js';
 // Switches, also on a computer: ?phone ?full ?r=<metres> ?lights=<n> ?fx (phones keep shadows, AA & SSR) ?noshadow ?noaa
 // ?nossr ?nostorage ?noreverse ?webgl ?probe (runs through the variants in turn and shows which ones live)
 const FX_QUERY = new URLSearchParams(location.search);
+// ?world=lagos selects the authored Marina blockout; anything else keeps the NYC build (the live Pages link).
+const WORLD = FX_QUERY.get('world') === 'lagos' ? 'lagos' : 'nyc';
 const PHONE_FX_OFF = PHONE && !FX_QUERY.has('fx') ? ['noshadow', 'noaa', 'nossr', 'webgl'] : [];
 const FX_OFF = { has: (k) => FX_QUERY.has(k) || PHONE_FX_OFF.includes(k), get: (k) => FX_QUERY.get(k) };
 let leaving = false; // the page is going away (phone mode lets the GPU go then, see pagehide): not a loss
@@ -174,47 +176,62 @@ async function initApp() {
   await yieldToBrowser();
 
   if (loadingStatus) {
-    loadingStatus.textContent = 'Constructing Manhattan Grid, Landmarks & Streetscape...';
+    loadingStatus.textContent = WORLD === 'lagos'
+      ? 'Building Lagos Island: Marina, Broad Street & the lagoon...'
+      : 'Constructing Manhattan Grid, Landmarks & Streetscape...';
   }
 
-  // 3. Build Manhattan Geography, Iconic Landmarks, Blocks, Street Details & Traffic
-  const cityGrid = buildCityGrid(scene);
-  markInit('cityGrid');
-  await yieldToBrowser();
-  const boroughs = buildBoroughs(scene, { sidewalks: cityGrid.sidewalks });
-  markInit('boroughs');
-  await yieldToBrowser();
-  const { colliders: landmarkColliders } = buildLandmarks(scene);
-  markInit('landmarks');
-  await yieldToBrowser();
-  const cityBlocks = buildCityBlocks(scene);
-  markInit('blocks');
-  await yieldToBrowser();
-  const allColliders = [...landmarkColliders, ...cityBlocks.colliders, ...boroughs.colliders, ...(cityGrid.colliders || [])];
+  // 3. Build the selected world. New York stays byte-for-byte the same path; Lagos has its own authored
+  // district and never imports nyc-geodata.js.
+  let cityGrid, boroughs, cityBlocks, streetDetails, trafficSystem, highwayTraffic, allColliders, marina = null;
+  if (WORLD === 'lagos') {
+    const marinaModule = await import('./marina-world.js');
+    marina = await marinaModule.buildMarinaWorld(scene, renderer, lightingSystem);
+    marina.applyPlayerDanfo = (manager, targetScene) => marinaModule.applyPlayerDanfo(manager, targetScene);
+    marina.applyUi = () => marinaModule.applyMarinaUi(marina);
+    ({ cityGrid, boroughs, cityBlocks, streetDetails, trafficSystem, highwayTraffic, allColliders } = marina);
+    markInit('marina');
+    await yieldToBrowser();
+  } else {
+    cityGrid = buildCityGrid(scene);
+    markInit('cityGrid');
+    await yieldToBrowser();
+    boroughs = buildBoroughs(scene, { sidewalks: cityGrid.sidewalks });
+    markInit('boroughs');
+    await yieldToBrowser();
+    const { colliders: landmarkColliders } = buildLandmarks(scene);
+    markInit('landmarks');
+    await yieldToBrowser();
+    cityBlocks = buildCityBlocks(scene);
+    markInit('blocks');
+    await yieldToBrowser();
+    allColliders = [...landmarkColliders, ...cityBlocks.colliders, ...boroughs.colliders, ...(cityGrid.colliders || [])];
 
-  const streetDetails = buildStreetDetails(scene);
-  markInit('streetDetails');
-  await yieldToBrowser();
-  // Buildings turned along non-grid streets have oriented colliders whose world bounds reach past their lots: they stay
-  // inside the property line anyway, so the road network (lanes & sidewalks) doesn't need them.
-  // Elevated building sections that clear even a bus don't obstruct ground traffic.
-  const trafficSystem = createTrafficSystem(scene, cityGrid.sidewalks, [
-    ...cityGrid.footprints,
-    ...streetDetails.footprints,
-    ...allColliders.filter((c) => !c.obb && (c.minY ?? 0) < 3.5)
-  ], streetDetails.signalIntersections);
-  markInit('traffic');
-  await yieldToBrowser();
-  const highwayTraffic = createHighwayTraffic(scene, cityGrid.highwayLanes);
-  buildRoadPaint(scene, trafficSystem.network);
-  markInit('roadPaint');
-  await yieldToBrowser();
+    streetDetails = buildStreetDetails(scene);
+    markInit('streetDetails');
+    await yieldToBrowser();
+    // Buildings turned along non-grid streets have oriented colliders whose world bounds reach past their lots: they stay
+    // inside the property line anyway, so the road network (lanes & sidewalks) doesn't need them.
+    // Elevated building sections that clear even a bus don't obstruct ground traffic.
+    trafficSystem = createTrafficSystem(scene, cityGrid.sidewalks, [
+      ...cityGrid.footprints,
+      ...streetDetails.footprints,
+      ...allColliders.filter((c) => !c.obb && (c.minY ?? 0) < 3.5)
+    ], streetDetails.signalIntersections);
+    markInit('traffic');
+    await yieldToBrowser();
+    highwayTraffic = createHighwayTraffic(scene, cityGrid.highwayLanes);
+    buildRoadPaint(scene, trafficSystem.network);
+    markInit('roadPaint');
+    await yieldToBrowser();
+  }
 
   // 4. Initialize Third-Person Controllers (Person, Car, Cyclist, Helicopter) & Multi-Camera System
   const controllerManager = new ThirdPersonControllerManager(scene, allColliders);
+  const PLAYER_STATE_KEY = `market-rush-player-${WORLD}`;
   // Reuse teleport placement so saved players return at rest, close to their last positions.
   try {
-    const saved = JSON.parse(localStorage.getItem('nyc-player-state'));
+    const saved = JSON.parse(localStorage.getItem(PLAYER_STATE_KEY));
     if (saved?.version === 1) {
       for (const mode of Object.keys(controllerManager.entities)) {
         const p = saved.entities?.[mode];
@@ -226,12 +243,25 @@ async function initApp() {
     }
   } catch { /* Missing or unavailable storage does not prevent playing. */ }
 
+  // Lagos: put every mode on the Marina, not on Times Square, then start in the danfo.
+  if (WORLD === 'lagos' && marina) {
+    for (const mode of Object.keys(controllerManager.entities)) {
+      controllerManager.setMode(mode);
+      controllerManager.teleportActiveTo(
+        marina.spawn.x, marina.spawn.z, marina.spawn.heading,
+        mode === 'helicopter' ? 55 : 0
+      );
+    }
+    controllerManager.setMode('car');
+    if (marina.applyPlayerDanfo) marina.applyPlayerDanfo(controllerManager, scene);
+  }
+
   function savePlayerState() {
     try {
       const entities = Object.fromEntries(Object.entries(controllerManager.entities).map(([mode, entity]) => [mode, {
         x: entity.position.x, y: entity.position.y, z: entity.position.z, heading: entity.heading
       }]));
-      localStorage.setItem('nyc-player-state', JSON.stringify({ version: 1, activeMode: controllerManager.activeMode, entities }));
+      localStorage.setItem(PLAYER_STATE_KEY, JSON.stringify({ version: 1, activeMode: controllerManager.activeMode, entities }));
     } catch { /* Storage may be disabled or full. */ }
   }
 
@@ -268,13 +298,15 @@ async function initApp() {
   await yieldToBrowser();
 
   // Island-wide static geometry: chunk & distance-cull the small props, shadow stand-ins for the big casters
-  // (scene-culling.js)
-  const cullingRoots = ['ManhattanCityGrid', 'ManhattanCityBlocks', 'ManhattanStreetDetails', 'ManhattanLandmarks', 'Boroughs']
-    .map((name) => scene.getObjectByName(name))
-    .filter(Boolean);
-  // (phone mode, no sun shadows: no shadow stand-ins either, ~40 MB)
-  setupSceneCulling(scene, cullingRoots, lightingSystem.sunLight.castShadow ? lightingSystem.sunLight.shadow : null);
-  if (FX_QUERY.has('debug')) window.nyc = { scene, renderer }; // (for measuring from the console)
+  // (scene-culling.js). The Marina blockout is one compact district; frustum culling is enough.
+  if (WORLD !== 'lagos') {
+    const cullingRoots = ['ManhattanCityGrid', 'ManhattanCityBlocks', 'ManhattanStreetDetails', 'ManhattanLandmarks', 'Boroughs']
+      .map((name) => scene.getObjectByName(name))
+      .filter(Boolean);
+    // (phone mode, no sun shadows: no shadow stand-ins either, ~40 MB)
+    setupSceneCulling(scene, cullingRoots, lightingSystem.sunLight.castShadow ? lightingSystem.sunLight.shadow : null);
+  }
+  if (FX_QUERY.has('debug')) window.nyc = { THREE, scene, renderer, world: marina, controllerManager, cameraSystem, lightingSystem }; // (for measuring from the console)
   markInit('culling');
   await yieldToBrowser();
 
@@ -334,6 +366,10 @@ async function initApp() {
   })();
   const colorGrade = createPostProcessing(renderer, scenePassColor, reflections);
   const renderPipeline = new THREE.RenderPipeline(renderer, colorGrade.outputNode);
+  if (window.nyc) window.nyc.renderPipeline = renderPipeline; // (?debug: let probes render an arbitrary camera)
+
+  // Lagos swaps the NYC-specific teleport list, scenic cameras, minimap and time label before the UI is queried.
+  if (WORLD === 'lagos' && marina?.applyUi) marina.applyUi();
 
   // 6. Wire UI Controls (Strictly using safe DOM APIs: textContent, classList, addEventListener)
   const modeButtons = document.querySelectorAll('[data-mode]');
@@ -419,7 +455,10 @@ async function initApp() {
     }
   }
 
+  const followCameras = WORLD === 'lagos' ? CAMERA_PRESETS.filter((p) => p.category === 'follow') : CAMERA_PRESETS;
+
   function selectCamera(camId, snap = false) {
+    if (WORLD === 'lagos' && !followCameras.some((p) => p.id === camId)) return;
     cameraSystem.setCameraPreset(camId, snap);
     cameraButtons.forEach((btn) => {
       btn.classList.toggle('active', btn.getAttribute('data-camera') === camId);
@@ -428,11 +467,11 @@ async function initApp() {
     if (elCamera) elCamera.textContent = preset.name;
   }
 
-  // Steps through CAMERA_PRESETS (V / Shift+V, and the arrows either side of the camera name)
+  // Steps through the available presets (V / Shift+V, and the arrows either side of the camera name)
   function cycleCamera(step) {
-    const n = CAMERA_PRESETS.length;
-    const idx = CAMERA_PRESETS.findIndex((p) => p.id === cameraSystem.activePresetId);
-    selectCamera(CAMERA_PRESETS[(idx + step + n) % n].id, true);
+    const n = followCameras.length;
+    const idx = followCameras.findIndex((p) => p.id === cameraSystem.activePresetId);
+    selectCamera(followCameras[(idx + step + n) % n].id, true);
   }
 
   function selectTime(timeId) {
@@ -565,12 +604,20 @@ async function initApp() {
     mapSystem.waypoint = {
       x: destination.x,
       z: destination.z,
-      name: getLocationLabel(destination.x, destination.z)
+      name: locationLabel(destination.x, destination.z)
     };
     return destination;
   }
 
-  const mapSystem = new NYCMapSystem({
+  const locationLabel = marina?.getLocationLabel || getLocationLabel;
+  const mapSystem = WORLD === 'lagos' ? {
+    isFullMapOpen: false,
+    waypoint: null,
+    update() {},
+    toggleFullMap() {},
+    renderFullMap() {},
+    resizeFullCanvas() {}
+  } : new NYCMapSystem({
     controllerManager,
     cameraSystem,
     trafficSystem,
@@ -590,7 +637,7 @@ async function initApp() {
   teleportButtons.forEach((btn) => {
     btn.addEventListener('click', () => {
       const key = btn.getAttribute('data-teleport');
-      const loc = TELEPORT_LOCATIONS[key];
+      const loc = (WORLD === 'lagos' ? marina.teleports : TELEPORT_LOCATIONS)[key];
       if (loc) {
         teleportTo(loc.x, loc.z, loc.heading);
       }
@@ -674,11 +721,14 @@ async function initApp() {
   // Initialize the UI and chase camera around the restored player, or the default taxi on a first visit.
   selectMode(controllerManager.activeMode);
   selectCamera('chase', true);
-  selectTime('golden');
+  selectTime(WORLD === 'lagos' ? 'lagos' : 'golden');
   // the web fonts change the buttons' widths once they arrive
   if (document.fonts) document.fonts.ready.then(placeModeIndicator);
-  // Phone mode with a smaller area: turn players back at its edge, facing Times Square
-  const phoneEdge = PHONE_AREA ? () => {
+  // Phone mode with a smaller area: turn players back at its edge, facing Times Square.
+  // Lagos uses the Marina bounds instead (and works on desktop too).
+  const phoneEdge = WORLD === 'lagos' && marina
+    ? () => marina.edge(controllerManager, touchControls, gamepadControls, cameraSystem)
+    : PHONE_AREA ? () => {
     const ent = controllerManager.getActiveEntity();
     if (!ent) return;
     const dx = ent.position.x - PHONE_AREA.x, dz = ent.position.z - PHONE_AREA.z;
@@ -811,6 +861,7 @@ async function initApp() {
       controllerManager.activeMode,
       cameraSystem.camera
     );
+    if (marina?.update) marina.update(dt, elapsed); // Lagos traffic & pedestrian matrices
     highwayTraffic.update(dt, cameraSystem.camera, controllerManager.getActiveEntity(), controllerManager.activeMode);
     if (!document.hidden && now >= nextPlayerSave) {
       savePlayerState();
@@ -824,7 +875,7 @@ async function initApp() {
     mapSystem.update();
     audioSystem.update(dt, elapsed, cameraSystem.camera, lightingSystem.activePresetId === 'midnight');
     if (phoneEdge) phoneEdge();
-    if (warmedUp) updateSceneCulling(cameraSystem.camera.position); // the warm-up frame draws every chunk
+    if (warmedUp && WORLD !== 'lagos') updateSceneCulling(cameraSystem.camera.position); // the warm-up frame draws every chunk
 
     // Render frame via TSL RenderPipeline (SSR + Bloom)
     if (!warmedUp && !PHONE) { // (phone mode: one frame of every chunk at once is more than the GPU does in time)
@@ -916,7 +967,7 @@ async function initApp() {
       if (elAltitude) elAltitude.textContent = altFt.toLocaleString('en-US');
       // The street corner of the player on the follow cameras, of the camera itself on the scenic ones
       const where = cameraSystem.getActivePreset().category === 'follow' ? activeEnt.position : cameraSystem.currentPos;
-      renderLocation(getLocationLabel(where.x, where.z));
+      renderLocation(locationLabel(where.x, where.z));
     }
   });
 }

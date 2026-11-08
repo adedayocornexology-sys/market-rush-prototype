@@ -29,6 +29,33 @@ import { PHONE } from './city-config.js';
 // and Occlusion-Aware Urban Canyon Global Illumination for Three.js r186 WebGPURenderer
 
 const TIME_PRESETS = {
+  // Market Rush: Lagos Island / Marina. Low Atlantic sun, lagoon haze, warm concrete.
+  lagos: {
+    id: 'lagos',
+    name: 'Marina Sunset · 17:20',
+    sunDir: new THREE.Vector3(-0.72, 0.40, -0.56).normalize(),
+    sunColor: 0xffd0a0,
+    sunIntensity: 6.5,
+    hemiSky: 0xbcd0d8,
+    hemiGround: 0xc08a5e,
+    hemiIntensity: 1.62,
+    skyTop: 0x5b7f96,
+    skyHorizon: 0xf3d9ae,
+    fogColor: 0xe8d3b2,
+    fogDensity: 0.00034,
+    interiorGlow: 0.34,
+    roadWetness: 0.10,
+    envIntensity: 0.56,
+    canyonBounce: 0.62,
+    turbidity: 9.5,
+    rayleigh: 3.0,
+    mieCoefficient: 0.010,
+    mieDirectionalG: 0.90,
+    cloudCoverage: 0.42,
+    cloudDensity: 0.40,
+    skyExposure: 0.150,
+    nightFactor: 0.0
+  },
   golden: {
     id: 'golden',
     name: 'Golden Hour · 17:45',
